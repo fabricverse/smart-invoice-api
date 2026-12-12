@@ -1,87 +1,55 @@
-import frappe, time, json, requests
-from frappe.utils import now_datetime
-from datetime import timedelta
-from smart_invoice_api.api import get_last_request_date, get_settings, call_vsdc
-from smart_invoice_api.smart_invoice_api.doctype.sync_request.sync_request import calculate_backoff_delay
+"""Background retry of requests that could not reach the VSDC (offline mode, T20A/T21A).
+
+While the VSDC is unreachable, transactions are still saved in ERPNext and their
+Sync Requests stay in "Connection Error". This job runs every few minutes, checks
+that each company's VSDC is reachable again, and re-sends the queued requests
+oldest first, so invoices reach ZRA in the order they were made.
+"""
+
+import frappe
+import requests
+
+from smart_invoice_api.api import get_settings
+
+RETRY_ENDPOINTS = [
+    "/trnsSales/saveSales",
+    "/trnsPurchase/savePurchase",
+    "/stock/saveStockItems",
+    "/stockMaster/saveStockMaster",
+    "/items/saveItem",
+    "/items/updateItem",
+    "/branches/saveBrancheCustomers",
+]
+BATCH_SIZE = 200
+
+
+def vsdc_is_reachable(company):
+    try:
+        settings = get_settings(company)
+        return requests.get(settings.base_url, timeout=5).status_code < 500
+    except Exception:
+        return False
+
 
 def sync_failed_requests():
-    print("start automated sync")
+    from smart_invoice_api.smart_invoice_api.doctype.sync_request.sync_request import sync
 
-    if not connect():
-        print('not connection, exiting ...')
-        return
-
-    settings = frappe.get_doc("VSDC Settings")
-
-    requests = frappe.get_all('Sync Request',
-        filters={
-            'endpoint': ['in', ['/trnsSales/saveSales', '/trnsPurchase/savePurchase', '/stock/saveStockItems', '/stockMaster/saveStockMaster']],
-            'status': ['in', ['Connection Error', 'New']],
-            'attempts': ['<=', int(settings.number_of_retries)],
-            'response': ['is', 'set']
-        },
-        pluck='name')
-
-    print(f"{len(requests)} items queued for sync", requests)
-    
-    for request in requests:
-        doc = frappe.get_doc('Sync Request', request)
-        doc.queue()
-    
-    print('automatic sync complete')
-
-
-def connect():
-    if test_connection():
-        return True
-    return False
-
-@frappe.whitelist()
-def test_connection():   
-    settings = get_settings()
-    data={
-        "tpin": settings.tpin, 
-        "bhf_id": "000"
-    }
-    
-    if not data:
-        data = frappe.request.json
-    endpoint = "/branches/selectBranches"
-
-    if data.get("initialize", False):
-        last_req_dt = "20250101200000"
-    else:
-        last_req_dt = get_last_request_date(endpoint)
-    
-    data = {
-        "tpin": data["tpin"],
-        "bhfId": data["bhf_id"],
-        "lastReqDt": last_req_dt
-    }
-    response = call_vsdc(endpoint, data)
-    if response:
-        if response and response.get('error', response) != "Smart Invoice VSDC Timeout":
-            if response and not response.get('error') and response.get('resultCd') in ["000", "001"]:
-                return True
-    return False
-
-    # Get the current time and subtract the required minutes
-    # interval = now_datetime() - timedelta(minutes=6)
-
-    # # Fetch all Sync Requests for the specified endpoint in the given time interval
-    # last_test = frappe.get_all("Sync Request", 
-    #     fields=['attempts'],
-    #     filters=[
-    #         ["endpoint", "=", "/branches/selectBranches"],
-    #         ["creation", ">=", interval]
-    #     ],
-    #     order_by="creation desc"
-    # )
-
-    # test_count = len(last_test)
-    # delay = calculate_backoff_delay(test_count) * 10
-
-    # print(f"Number of tests in the last 10 minutes: {test_count}")
-    # print(f"delay: {delay}")
-
-    # time.sleep(delay)
+    pending = frappe.get_all(
+        "Sync Request",
+        filters={"endpoint": ["in", RETRY_ENDPOINTS], "status": "Connection Error"},
+        fields=["name", "company"],
+        order_by="creation asc",
+        limit=BATCH_SIZE,
+    )
+    reachable = {}
+    for row in pending:
+        if row.company not in reachable:
+            reachable[row.company] = vsdc_is_reachable(row.company)
+        if not reachable[row.company]:
+            continue
+        # Run in this job, one at a time and in order, rather than enqueueing in parallel.
+        sync(row.name)
+        status = frappe.db.get_value("Sync Request", row.name, "status")
+        if status == "Connection Error":
+            # Went offline again mid-batch: stop for this company, keep the order.
+            reachable[row.company] = False

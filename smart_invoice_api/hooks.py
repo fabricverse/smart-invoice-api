@@ -147,11 +147,10 @@ doc_events = {
 #     },
 # }
 scheduler_events = {
-#    "cron": {
-# 		"* * * * *": [
-# 			"smart_invoice_api.sync.sync_failed_requests"
-# 		]
-#    }
+    "cron": {
+        # Re-send transactions saved while the VSDC was unreachable (offline mode)
+        "*/5 * * * *": ["smart_invoice_api.sync.sync_failed_requests"]
+    },
 	# "all": [
 	# 	"smart_invoice_api.tasks.all"
 	# ],
