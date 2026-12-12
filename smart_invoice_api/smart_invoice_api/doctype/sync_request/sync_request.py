@@ -9,6 +9,13 @@ from frappe.model.document import Document
 from smart_invoice_api.api import call_vsdc, get_settings
 
 
+def vsdc_queue():
+    """Dedicated "vsdc" queue when the bench defines one (common_site_config
+    "workers": {"vsdc": {...}}), else the default queue. Enqueueing to an
+    undefined queue raises, which used to break every sync on such benches."""
+    return "vsdc" if "vsdc" in (frappe.conf.get("workers") or {}) else "default"
+
+
 class SyncRequest(Document):
     def after_insert(self):
         """Triggered whenever the document is saved."""
@@ -23,7 +30,7 @@ class SyncRequest(Document):
 
         frappe.enqueue(
             "smart_invoice_api.smart_invoice_api.doctype.sync_request.sync_request.sync",
-            queue="vsdc",
+            queue=vsdc_queue(),
             timeout=300,
             doc_name=self.name,
             now=frappe.flags.in_test,
