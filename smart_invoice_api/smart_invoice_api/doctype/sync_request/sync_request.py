@@ -28,6 +28,12 @@ class SyncRequest(Document):
     def queue_sync(self):
         """Enqueues the sync process to run in the background."""
 
+        if frappe.flags.in_test and frappe.flags.sync_after_commit:
+            # Tests that need production ordering (the sync runs only after the
+            # triggering save is committed) set this flag; there is no worker in tests.
+            frappe.db.after_commit.add(lambda name=self.name: sync(name))
+            return
+
         frappe.enqueue(
             "smart_invoice_api.smart_invoice_api.doctype.sync_request.sync_request.sync",
             queue=vsdc_queue(),
